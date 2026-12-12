@@ -5,6 +5,22 @@
 #include <esp_wifi.h>
 #include <DFRobot_DHT20.h>
 #include <math.h>
+#include <Adafruit_NeoPixel.h>
+
+#define LIGHT_COMMAND_MAGIC 0x4C434D31UL
+#define LIGHT_STATUS_MAGIC 0x4C535431UL
+struct LightCommandPacket {
+    uint32_t magic, request_id;
+    uint8_t command, reserved[3];
+};
+struct LightStatusPacket {
+    uint32_t magic, request_id;
+    float raw;
+    uint8_t mode, on, reserved[2];
+};
+static_assert(sizeof(LightCommandPacket) == 12, "Light command size");
+static_assert(sizeof(LightStatusPacket) == 16, "Light status size");
+
 
 #define SDA_PIN 11
 #define SCL_PIN 12
@@ -43,6 +59,17 @@ static_assert(sizeof(AckPacket) == 8, "ACK packet layout changed");
 static_assert(sizeof(FanCommandPacket) == 12, "Fan command layout changed");
 static_assert(sizeof(FanStatusPacket) == 12, "Fan status layout changed");
 
+#define LIGHT_LED_PIN 18
+#define LIGHT_SENSOR_PIN 1
+#define DARK_THRESHOLD 500
+#define BRIGHT_THRESHOLD 1500
+Adafruit_NeoPixel roomLight(4, LIGHT_LED_PIN, NEO_GRB + NEO_KHZ800);
+QueueHandle_t lightQueue = nullptr;
+bool lightAutoMode = true, lightOn = false;
+float lightRaw = 0;
+bool lightValid = false;
+uint8_t darkCount = 0, brightCount = 0;
+uint32_t lastLightSample = 0, lastLightStatus = 0;
 QueueHandle_t ackQueue = nullptr;
 QueueHandle_t fanQueue = nullptr;
 uint32_t sequenceNumber = 0;
@@ -82,6 +109,61 @@ void sendFanStatus(uint32_t requestId) {
     lastFanStatusMs = millis();
 }
 
+void setRoomLight(bool on) {
+    lightOn = on;
+    for (int i = 0; i < 4; ++i)
+        roomLight.setPixelColor(i, on ? roomLight.Color(255,255,255) : 0);
+    roomLight.show();
+}
+void sendLightStatus(uint32_t id) {
+    if (!lightValid) return;
+    LightStatusPacket status = {};
+    status.magic = LIGHT_STATUS_MAGIC;
+    status.request_id = id;
+    status.raw = lightRaw;
+    status.mode = lightAutoMode ? 0 : 1;
+    status.on = lightOn ? 1 : 0;
+    if (esp_now_send(broadcastAddress, reinterpret_cast<const uint8_t*>(&status), sizeof(status)) != ESP_OK)
+        Serial.println("LIGHT STATUS TX ERROR");
+    lastLightStatus = millis();
+}
+void serviceLight() {
+    // Sample independently of DHT20 and ACK retries. No blocking delay here.
+    if (!lightValid || millis() - lastLightSample >= 1000) {
+        lastLightSample = millis();
+        uint32_t sum = 0;
+        for (int i = 0; i < 20; ++i) sum += analogRead(LIGHT_SENSOR_PIN);
+        lightRaw = sum / 20.0f;
+        lightValid = true;
+        if (lightAutoMode) {
+            if (lightRaw <= DARK_THRESHOLD) {
+                if (darkCount < 3) ++darkCount;
+                brightCount = 0;
+            } else if (lightRaw >= BRIGHT_THRESHOLD) {
+                if (brightCount < 3) ++brightCount;
+                darkCount = 0;
+            } else { darkCount = brightCount = 0; }
+            if ((!lightOn && darkCount >= 3) || (lightOn && brightCount >= 3)) {
+                setRoomLight(!lightOn);
+                Serial.printf("LIGHT AUTO %s raw=%.1f\n", lightOn ? "ON" : "OFF", lightRaw);
+                sendLightStatus(0);
+            }
+        }
+    }
+    LightCommandPacket cmd;
+    while (xQueueReceive(lightQueue, &cmd, 0) == pdTRUE) {
+        if (cmd.command != 3) {
+            darkCount = brightCount = 0;
+            lightAutoMode = cmd.command == 0;
+            if (!lightAutoMode) setRoomLight(cmd.command == 1);
+        }
+        Serial.printf("LIGHT CMD=%u ID=%lu MODE=%s ON=%u\n", cmd.command,
+                      (unsigned long)cmd.request_id, lightAutoMode ? "AUTO" : "MANUAL", lightOn ? 1U : 0U);
+        sendLightStatus(cmd.request_id);
+    }
+    if (millis() - lastLightStatus >= 2000) sendLightStatus(0);
+}
+
 void onReceive(const uint8_t *mac, const uint8_t *data, int len) {
     if (len == (int)sizeof(AckPacket)) {
         AckPacket ack;
@@ -93,10 +175,16 @@ void onReceive(const uint8_t *mac, const uint8_t *data, int len) {
         memcpy(&cmd, data, sizeof(cmd));
         if (cmd.magic == FAN_COMMAND_MAGIC && cmd.command <= 3 && fanQueue != nullptr)
             xQueueSend(fanQueue, &cmd, 0);
+        else if (cmd.magic == LIGHT_COMMAND_MAGIC && cmd.command <= 3 && lightQueue != nullptr) {
+            LightCommandPacket lightCmd;
+            memcpy(&lightCmd, data, sizeof(lightCmd));
+            xQueueSend(lightQueue, &lightCmd, 0);
+        }
     }
 }
 
 void processFanCommands() {
+    serviceLight();
     FanCommandPacket cmd;
     while (xQueueReceive(fanQueue, &cmd, 0) == pdTRUE) {
         if (cmd.command == 0) {
@@ -132,6 +220,11 @@ void setup() {
     digitalWrite(FAN_S2, LOW);
     pinMode(FAN_S1, OUTPUT);
     pinMode(FAN_S2, OUTPUT);
+    pinMode(LIGHT_SENSOR_PIN, INPUT);
+    analogReadResolution(12);
+    roomLight.begin();
+    roomLight.setBrightness(64);
+    setRoomLight(false);
     Serial.println("FAN AUTO READY");
     Serial.println("FAN INITIAL STATE: OFF");
     delay(1500);
@@ -145,7 +238,8 @@ void setup() {
     Serial.println("DHT20 INIT SUCCESS");
     ackQueue = xQueueCreate(10, sizeof(AckPacket));
     fanQueue = xQueueCreate(10, sizeof(FanCommandPacket));
-    if (!ackQueue || !fanQueue) {
+    lightQueue = xQueueCreate(10, sizeof(LightCommandPacket));
+    if (!ackQueue || !fanQueue || !lightQueue) {
         Serial.println("QUEUE ERROR");
         while (true) delay(1000);
     }
@@ -173,6 +267,8 @@ void setup() {
     Serial.println("ACK SENDER READY");
     Serial.println("SMART ROOM FAN AUTO/MANUAL READY");
     sendFanStatus(0);
+    Serial.println("SMART ROOM LIGHT AUTO/MANUAL READY");
+    serviceLight();
 }
 
 void loop() {

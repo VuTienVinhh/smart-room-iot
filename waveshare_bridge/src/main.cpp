@@ -5,6 +5,21 @@
 #include <esp_now.h>
 #include <esp_wifi.h>
 
+
+#define LIGHT_COMMAND_MAGIC 0x4C434D31UL
+#define LIGHT_STATUS_MAGIC 0x4C535431UL
+struct LightCommandPacket {
+    uint32_t magic, request_id;
+    uint8_t command, reserved[3];
+};
+struct LightStatusPacket {
+    uint32_t magic, request_id;
+    float raw;
+    uint8_t mode, on, reserved[2];
+};
+static_assert(sizeof(LightCommandPacket) == 12, "Light command size");
+static_assert(sizeof(LightStatusPacket) == 16, "Light status size");
+
 #define RELAY_CH1 1
 #define ESPNOW_CHANNEL 1
 #define ACK_MAGIC 0x41434B31UL
@@ -53,6 +68,15 @@ QueueHandle_t fanStatusQueue = nullptr;
 uint8_t lastYoloMac[6] = {};
 bool yoloKnown = false;
 uint32_t fanNextRequestId = 1;
+QueueHandle_t lightStatusQueue = nullptr;
+uint32_t lightNextRequestId = 1;
+FanStatusPacket latestFan = {}, confirmedFan = {};
+LightStatusPacket latestLight = {}, confirmedLight = {};
+bool fanReceived = false, lightReceived = false;
+uint32_t lastFanMs = 0, lastLightMs = 0;
+void processEspNow();
+void processFanStatuses();
+void processLightStatuses();
 
 bool relayState = false;
 bool sensorReceived = false;
@@ -149,75 +173,40 @@ Waveshare ESP32-S3 | On-device Web Server
 </div>
 
 <div class="card control">
-    <h2>Relay CH1</h2>
-    <div class="value" id="relay">--</div>
-
-    <button class="on" onclick="setRelay('on')">
-        Turn ON
-    </button>
-
-    <button class="off" onclick="setRelay('off')">
-        Turn OFF
-    </button>
-
-    <p id="connection">Connecting...</p>
+<h2>Cooling Fan</h2><div id="fan">Waiting...</div>
+<button class="on" onclick="command('fan','auto')">AUTO</button>
+<button class="on" onclick="command('fan','on')">MANUAL ON</button>
+<button class="off" onclick="command('fan','off')">MANUAL OFF</button>
 </div>
-
-</div>
-
+<div class="card control">
+<h2>Room Lighting</h2><div id="light">Waiting...</div><p id="ambient">--</p>
+<button class="on" onclick="command('light','auto')">AUTO</button>
+<button class="on" onclick="command('light','on')">MANUAL ON</button>
+<button class="off" onclick="command('light','off')">MANUAL OFF</button>
+<p>ADC 0–4095; AUTO ON ≤500, OFF ≥1500 (3 readings).</p>
+</div><p id="notice" role="status"></p><p id="connection">Connecting...</p></div>
 <script>
-async function refreshData() {
-    try {
-        const response = await fetch(
-            '/api/status',
-            {cache: 'no-store'}
-        );
-
-        if (!response.ok) throw Error("HTTP error");
-
-        const data = await response.json();
-
-        document.getElementById('temp').textContent =
-            data.sensor_online
-                ? data.temperature.toFixed(2) + ' C'
-                : '--';
-
-        document.getElementById('hum').textContent =
-            data.sensor_online
-                ? data.humidity.toFixed(2) + ' %'
-                : '--';
-
-        document.getElementById('relay').textContent =
-            data.relay_ch1 ? 'ON' : 'OFF';
-
-        document.getElementById('connection').textContent =
-            data.sensor_online
-                ? 'Sensor online | seq=' + data.seq
-                : 'Waiting for sensor data';
-
-    } catch (error) {
-        document.getElementById('connection').textContent =
-            'Web server disconnected';
-    }
+const el=id=>document.getElementById(id);
+let busy=false;
+async function refreshData(){
+ try{
+  const r=await fetch('/api/status',{cache:'no-store'});if(!r.ok)throw Error('HTTP error');
+  const d=await r.json();
+  el('temp').textContent=d.sensor_online?d.temperature.toFixed(2)+' C':'--';
+  el('hum').textContent=d.sensor_online?d.humidity.toFixed(2)+' %':'--';
+  for(const name of ['fan','light'])el(name).textContent=d[name+'_online']?d[name+'_mode']+' / '+(d[name+'_on']?'ON':'OFF'):'UNKNOWN / OFFLINE';
+  el('ambient').textContent=d.light_online?'Ambient light: '+d.light_raw.toFixed(1)+' ADC ('+d.light_percent.toFixed(1)+'% ADC range)':'Light sensor offline';
+  el('connection').textContent=d.sensor_online?'Sensor online | seq='+d.seq:'Waiting for sensor data';
+ }catch(e){el('connection').textContent='Web server disconnected';el('fan').textContent=el('light').textContent='UNKNOWN';}
 }
-
-async function setRelay(command) {
-    try {
-        const response = await fetch(
-            '/api/relay/' + command,
-            {method: 'POST'}
-        );
-
-        if (!response.ok) throw Error("Command failed");
-
-        await refreshData();
-    } catch (error) {
-        alert('Relay command failed');
-    }
+async function command(device,mode){
+ if(busy)return;busy=true;document.querySelectorAll('button').forEach(b=>b.disabled=true);
+ el('notice').textContent='Waiting for YoloUNO confirmation...';
+ try{const r=await fetch('/api/'+device+'/'+mode,{method:'POST'});const d=await r.json();if(!r.ok||!d.success)throw Error(d.error||'Command failed');el('notice').textContent=device+' confirmed: '+d.mode+' / '+(d.on?'ON':'OFF');}
+ catch(e){el('notice').textContent='Error: '+e.message;}
+ finally{busy=false;document.querySelectorAll('button').forEach(b=>b.disabled=false);refreshData();}
 }
-
-refreshData();
-setInterval(refreshData, 2000);
+refreshData();setInterval(()=>{if(!busy)refreshData();},2000);
 </script>
 
 </body>
@@ -261,6 +250,14 @@ void handleStatus() {
     json += ",\"relay_ch1\":";
     json += relayState ? "true" : "false";
 
+    json += ",\"fan_online\":"; json += (fanReceived && millis()-lastFanMs < 15000) ? "true" : "false";
+    json += ",\"fan_mode\":\""; json += latestFan.mode == 0 ? "AUTO" : "MANUAL"; json += "\"";
+    json += ",\"fan_on\":"; json += latestFan.on ? "true" : "false";
+    json += ",\"light_online\":"; json += (lightReceived && millis()-lastLightMs < 7000) ? "true" : "false";
+    json += ",\"light_mode\":\""; json += latestLight.mode == 0 ? "AUTO" : "MANUAL"; json += "\"";
+    json += ",\"light_on\":"; json += latestLight.on ? "true" : "false";
+    json += ",\"light_raw\":"; json += String(latestLight.raw, 1);
+    json += ",\"light_percent\":"; json += String(latestLight.raw * 100.0f / 4095.0f, 2);
     json += "}";
 
     server.send(200, "application/json", json);
@@ -278,45 +275,81 @@ void handleRelayOff() {
 
 // ==================== SERIAL ====================
 
-void sendFanCommand(const String &cmd) {
-    if (!yoloKnown || !esp_now_is_peer_exist(lastYoloMac)) {
-        Serial.println("{\"fan_error\":\"no_yolo_peer\"}");
-        return;
-    }
+uint32_t queueActuator(bool light, uint8_t command) {
+    if (!yoloKnown || !esp_now_is_peer_exist(lastYoloMac)) return 0;
+    uint32_t &next = light ? lightNextRequestId : fanNextRequestId;
+    uint32_t id = next++;
+    if (!id) id = next++;
     FanCommandPacket packet = {};
-    packet.magic = FAN_COMMAND_MAGIC;
-    packet.request_id = fanNextRequestId++;
-    if (cmd == "FAN AUTO") packet.command = 0;
-    else if (cmd == "FAN ON") packet.command = 1;
-    else if (cmd == "FAN OFF") packet.command = 2;
-    else if (cmd == "FAN STATUS") packet.command = 3;
-    else {
-        Serial.println("{\"fan_error\":\"invalid_command\"}");
-        return;
+    packet.magic = light ? LIGHT_COMMAND_MAGIC : FAN_COMMAND_MAGIC;
+    packet.request_id = id;
+    packet.command = command;
+    return esp_now_send(lastYoloMac, reinterpret_cast<uint8_t*>(&packet), sizeof(packet)) == ESP_OK ? id : 0;
+}
+void sendActuatorCommand(const String &cmd, bool light) {
+    String mode = cmd.substring(light ? 6 : 4);
+    uint8_t command = mode == "AUTO" ? 0 : mode == "ON" ? 1 : mode == "OFF" ? 2 : mode == "STATUS" ? 3 : 255;
+    uint32_t id = command <= 3 ? queueActuator(light, command) : 0;
+    if (!id) Serial.printf("{\"%s_error\":\"send_failed_or_invalid_command\"}\n", light ? "light" : "fan");
+    else Serial.printf("%s TX QUEUED request=%lu command=%u\n", light ? "LIGHT" : "FAN", (unsigned long)id, command);
+}
+// HTTP commands wait for matching firmware confirmation while servicing ESP-NOW.
+// Only serial-originated commands emit TX QUEUED lines for the PC gateway.
+void handleActuator(bool light, uint8_t command) {
+    uint32_t id = queueActuator(light, command);
+    if (!id) {server.send(503,"application/json","{\"success\":false,\"error\":\"YoloUNO unavailable\"}");return;}
+    uint32_t start = millis();
+    while (millis()-start < 1800) {
+        processEspNow(); processFanStatuses(); processLightStatuses();
+        uint32_t receivedId = light ? confirmedLight.request_id : confirmedFan.request_id;
+        if (receivedId == id) {
+            uint8_t mode = light ? confirmedLight.mode : confirmedFan.mode;
+            bool on = light ? confirmedLight.on : confirmedFan.on;
+            bool ok = command == 0 ? mode == 0 : mode == 1 && on == (command == 1);
+            String json = "{\"success\":"; json += ok ? "true" : "false";
+            json += ",\"mode\":\"";json += mode==0?"AUTO":"MANUAL";json += "\",\"on\":";json += on?"true":"false";json += "}";
+            server.send(ok?200:502,"application/json",json);return;
+        }
+        delay(2);
     }
-    esp_err_t result = esp_now_send(lastYoloMac,
-                                     reinterpret_cast<uint8_t*>(&packet), sizeof(packet));
-    if (result != ESP_OK) Serial.println("{\"fan_error\":\"send_failed\"}");
-    else Serial.printf("FAN TX QUEUED request=%lu command=%u\n",
-                       (unsigned long)packet.request_id, packet.command);
+    server.send(504,"application/json","{\"success\":false,\"error\":\"No matching confirmation\"}");
 }
 
 void processFanStatuses() {
     FanStatusPacket status = {};
     while (xQueueReceive(fanStatusQueue, &status, 0) == pdTRUE) {
+        latestFan = status;
+        if (status.request_id) confirmedFan = status;
+        fanReceived = true;
+        lastFanMs = millis();
         Serial.printf("{\"fan_mode\":\"%s\",\"fan_on\":%s,\"fan_request_id\":%lu}\n",
                      status.mode == 0 ? "AUTO" : "MANUAL",
                      status.on ? "true" : "false", (unsigned long)status.request_id);
     }
 }
 
+void processLightStatuses() {
+    LightStatusPacket status = {};
+    while (xQueueReceive(lightStatusQueue, &status, 0) == pdTRUE) {
+        if (!(status.raw >= 0 && status.raw <= 4095) || status.mode > 1 || status.on > 1) continue;
+        latestLight = status;
+        if (status.request_id) confirmedLight = status;
+        lightReceived = true; lastLightMs = millis();
+        Serial.printf("{\"light_mode\":\"%s\",\"light_on\":%s,\"light_raw\":%.1f,\"light_percent\":%.2f,\"light_request_id\":%lu}\n",
+            status.mode == 0 ? "AUTO" : "MANUAL", status.on ? "true" : "false", status.raw,
+            status.raw * 100.0f / 4095.0f, (unsigned long)status.request_id);
+    }
+}
 void processCommand(String cmd) {
     cmd.trim();
     cmd.toUpperCase();
 
     if (cmd.startsWith("FAN ")) {
-        sendFanCommand(cmd);
+        sendActuatorCommand(cmd, false);
         return;
+    }
+    if (cmd.startsWith("LIGHT ")) {
+        sendActuatorCommand(cmd, true); return;
     }
     if (cmd == "ON") {
         setRelay(true);
@@ -354,6 +387,12 @@ void onReceive(const uint8_t *mac,
                const uint8_t *data,
                int len) {
 
+    if (len == sizeof(LightStatusPacket)) {
+        LightStatusPacket status = {};
+        memcpy(&status, data, sizeof(status));
+        if (status.magic == LIGHT_STATUS_MAGIC && lightStatusQueue) xQueueSend(lightStatusQueue, &status, 0);
+        return;
+    }
     if (len == sizeof(FanStatusPacket)) {
         FanStatusPacket status = {};
         memcpy(&status, data, sizeof(status));
@@ -450,7 +489,8 @@ void setup() {
     rxQueue = xQueueCreate(20, sizeof(RxEvent));
     fanStatusQueue = xQueueCreate(12, sizeof(FanStatusPacket));
 
-    if (rxQueue == nullptr || fanStatusQueue == nullptr) {
+    lightStatusQueue = xQueueCreate(12, sizeof(LightStatusPacket));
+    if (rxQueue == nullptr || fanStatusQueue == nullptr || lightStatusQueue == nullptr) {
         Serial.println("QUEUE ERROR");
         while (true) delay(1000);
     }
@@ -502,6 +542,12 @@ void setup() {
     server.on("/api/relay/off",
               HTTP_POST, handleRelayOff);
 
+    server.on("/api/fan/auto", HTTP_POST, [](){handleActuator(false,0);});
+    server.on("/api/fan/on", HTTP_POST, [](){handleActuator(false,1);});
+    server.on("/api/fan/off", HTTP_POST, [](){handleActuator(false,2);});
+    server.on("/api/light/auto", HTTP_POST, [](){handleActuator(true,0);});
+    server.on("/api/light/on", HTTP_POST, [](){handleActuator(true,1);});
+    server.on("/api/light/off", HTTP_POST, [](){handleActuator(true,2);});
     server.onNotFound([]() {
         server.send(404, "text/plain", "Not Found");
     });
@@ -527,5 +573,6 @@ void loop() {
     checkSerialCommands();
     processEspNow();
     processFanStatuses();
+    processLightStatuses();
     delay(2);
 }

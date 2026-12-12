@@ -35,13 +35,14 @@
 <div class="grid">
   <section class="card"><div class="label">TEMPERATURE</div><div class="metric" id="temperature">--</div><div class="small">DHT20 · °C</div></section>
   <section class="card"><div class="label">HUMIDITY</div><div class="metric" id="humidity">--</div><div class="small">DHT20 · % RH</div></section>
-  <section class="card"><div class="label">RELAY CH1</div><div class="metric" id="relay">--</div><div class="small">State reported by Waveshare firmware</div></section>
+  <section class="card"><div class="label">AMBIENT LIGHT</div><div class="metric" id="ambient">--</div><div class="small" id="ambientRaw">ADC range · not lux</div></section>
 </div>
 <div class="bodygrid">
  <section class="card"><h2>Temperature history</h2><canvas id="tempChart" class="plot" aria-label="Temperature chart"></canvas><p class="small">Latest 180 readings · since Gateway started</p></section>
- <section class="card"><h2>Local relay control</h2><p>Control CH1 through USB Serial; this also publishes state to CoreIOT.</p>
-  <div class="buttons"><button class="turnon" id="onBtn" onclick="sendRelay(true)">Turn ON</button><button class="turnoff" id="offBtn" onclick="sendRelay(false)">Turn OFF</button></div>
-  <div class="notice" id="notice">Ready for commands</div>
+ <section class="card"><h2>Room Lighting</h2><p>AUTO: ON at ADC ≤500, OFF at ADC ≥1500 after three readings.</p>
+  <div class="grid" style="margin-top:12px;grid-template-columns:repeat(2,minmax(0,1fr))"><div><div class="label">MODE</div><div class="metric" style="font-size:25px" id="lightMode">UNKNOWN</div></div><div><div class="label">LIGHT STATE</div><div class="metric" style="font-size:25px" id="lightState">UNKNOWN</div></div></div>
+  <div class="buttons" style="flex-wrap:wrap"><button onclick="sendLight('AUTO')">AUTO</button><button class="turnon" onclick="sendLight('ON')">MANUAL ON</button><button class="turnoff" onclick="sendLight('OFF')">MANUAL OFF</button></div>
+  <div class="notice" id="lightNotice">Waiting for YoloUNO light status</div>
   <div style="height:14px"></div>
   <div class="kv"><span>Last sensor sequence</span><strong id="seq">--</strong></div>
   <div class="kv"><span>Messages received</span><strong id="received">0</strong></div>
@@ -50,7 +51,7 @@
 </div>
 <section class="card" style="margin-bottom:16px">
  <h2>Mini Fan – YoloUNO D3/D4 (F-FAN02)</h2>
- <p>Independent of Relay CH1. AUTO: ON above 30°C, OFF below 28°C.</p>
+ <p>AUTO: ON above 30°C, OFF below 28°C.</p>
  <div class="grid" style="margin-top:16px;grid-template-columns:repeat(2,minmax(0,1fr))">
    <div><div class="label">FAN MODE</div><div class="metric" style="font-size:25px" id="fanMode">UNKNOWN</div></div>
    <div><div class="label">FAN STATE</div><div class="metric" style="font-size:25px" id="fanState">UNKNOWN</div></div>
@@ -63,6 +64,7 @@
  <div class="notice" id="fanNotice">Waiting for YoloUNO fan status</div>
 </section>
 <section class="card"><h2>Humidity history</h2><canvas id="humChart" class="plot" aria-label="Humidity chart"></canvas><p class="small">Local visualization independent from the CoreIOT dashboard</p></section>
+<section class="card" style="margin-top:16px"><h2>Ambient light history</h2><canvas id="lightChart" class="plot" aria-label="Ambient light ADC chart"></canvas><p class="small">Latest 180 light reports · relative ADC range, not calibrated lux</p></section>
 <section class="card" style="margin-top:16px">
   <h2>AI Anomaly Detection · T09</h2>
   <p>Isolation Forest trained on normal room temperature & humidity. Events are saved locally and published to CoreIOT.</p>
@@ -93,27 +95,30 @@ async function refresh(){
   const d=await r.json();
   id('temperature').textContent=d.sensor_online && d.temperature!==null ? d.temperature.toFixed(2)+' °C':'--';
   id('humidity').textContent=d.sensor_online && d.humidity!==null ? d.humidity.toFixed(2)+' %':'--';
-  id('relay').textContent=d.relay_ch1===null?'UNKNOWN':(d.relay_ch1?'ON':'OFF');
-  id('fanMode').textContent=d.fan_mode||'UNKNOWN';
-  id('fanState').textContent=d.fan_on===null?'UNKNOWN':(d.fan_on?'ON':'OFF');
+  id('ambient').textContent=d.light_online?d.light_percent.toFixed(1)+' %':'--';
+  id('ambientRaw').textContent=d.light_online?d.light_raw.toFixed(1)+' / 4095 ADC (not lux)':'Light sensor offline';
+  id('lightMode').textContent=d.light_online?d.light_mode:'UNKNOWN';
+  id('lightState').textContent=d.light_online?(d.light_on?'ON':'OFF'):'UNKNOWN';
+  id('fanMode').textContent=d.fan_online?d.fan_mode:'UNKNOWN';
+  id('fanState').textContent=d.fan_online?(d.fan_on?'ON':'OFF'):'UNKNOWN';
   id('seq').textContent=d.seq??'--';id('received').textContent=d.received;
   id('lastUpdate').textContent=d.last_timestamp ? new Date(d.last_timestamp).toLocaleTimeString():'--';
   badge(id('sensorBadge'),d.sensor_online,'Sensor: ONLINE','Sensor: OFFLINE');
   badge(id('mqttBadge'),d.mqtt_online,'CoreIOT: CONNECTED','CoreIOT: OFFLINE');
  }catch(err){badge(id('sensorBadge'),false,'','Gateway: OFFLINE');badge(id('mqttBadge'),false,'','CoreIOT: UNKNOWN');}
 }
-async function sendRelay(state){
- if(busy)return;busy=true;id('onBtn').disabled=id('offBtn').disabled=true;
- id('notice').className='notice';id('notice').textContent='Sending '+(state?'ON':'OFF')+' ...';
+async function sendLight(mode){
+ if(busy)return;busy=true;
+ id('lightNotice').className='notice';id('lightNotice').textContent='Sending '+mode+' ...';
  try{
-  const r=await fetch('/api/relay',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({state})});
-  const d=await r.json();
-  if(!r.ok || !d.success)throw Error(d.error||'Relay response did not match command');
-  id('notice').textContent='Relay CH1 '+(d.relay_ch1?'ON':'OFF')+' confirmed by firmware';
- }catch(err){id('notice').className='notice error';id('notice').textContent='Error: '+err.message;}
- finally{busy=false;id('onBtn').disabled=id('offBtn').disabled=false;refresh();}
+  const r=await fetch('/api/light',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode})});
+  const d=await r.json();if(!r.ok||!d.success)throw Error(d.error||'No light confirmation');
+  id('lightNotice').textContent='YoloUNO confirmed '+d.light_mode+' / '+(d.light_on?'ON':'OFF');
+ }catch(err){id('lightNotice').className='notice error';id('lightNotice').textContent='Error: '+err.message;}
+ finally{busy=false;refresh();}
 }
 async function sendFan(mode){
+ if(busy)return;busy=true;
  id('fanNotice').className='notice';id('fanNotice').textContent='Sending '+mode+' ...';
  try {
   const r=await fetch('/api/fan',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode})});
@@ -121,7 +126,7 @@ async function sendFan(mode){
   id('fanNotice').textContent='YoloUNO confirmed '+d.fan_mode+' / '+(d.fan_on?'ON':'OFF');
  } catch(err) {
   id('fanNotice').className='notice error';id('fanNotice').textContent='Error: '+err.message;
- } finally { refresh(); }
+ } finally { busy=false;refresh(); }
 }
 function drawChart(canvas,points,key,color,unit){
  const box=canvas.getBoundingClientRect();const w=Math.max(300,box.width),h=190,ratio=window.devicePixelRatio||1;
@@ -139,7 +144,7 @@ function drawChart(canvas,points,key,color,unit){
  c.fillStyle='#64748b';c.fillText('Older',l,h-5);c.fillText('Latest '+unit,w-75,h-5);
 }
 async function refreshCharts(){try{const r=await fetch('/api/history',{cache:'no-store'});if(!r.ok)return;const pts=await r.json();
- drawChart(id('tempChart'),pts,'temperature','#2563eb','°C');drawChart(id('humChart'),pts,'humidity','#0c9664','%');}catch(err){}}
+ drawChart(id('tempChart'),pts,'temperature','#2563eb','°C');drawChart(id('humChart'),pts,'humidity','#0c9664','%');const lr=await fetch('/api/light/history',{cache:'no-store'});if(lr.ok)drawChart(id('lightChart'),await lr.json(),'light_raw','#b7791f','ADC');}catch(err){}}
 async function refreshAI(){
  try {
   const [stateResponse, eventResponse] = await Promise.all([

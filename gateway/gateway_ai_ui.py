@@ -1,6 +1,6 @@
 """Smart Room T10: PC-local Web UI + ESP-NOW bridge + CoreIOT MQTT/RPC.
 
-Run: python gateway/gateway_local_ui.py COM10
+Run: python gateway/gateway_ai_ui.py COM10
 One process owns the serial port. Keep previous gateway scripts stopped.
 """
 
@@ -45,6 +45,12 @@ state = {
     "relay_ch1": None,
     "fan_mode": None,
     "fan_on": None,
+    "light_mode": None,
+    "light_on": None,
+    "light_raw": None,
+    "light_percent": None,
+    "last_light_monotonic": None,
+    "last_fan_monotonic": None,
     "last_timestamp": None,
     "last_monotonic": None,
     "received": 0,
@@ -54,6 +60,7 @@ state = {
     "ai_anomaly": False,
 }
 history = deque(maxlen=180)
+light_history = deque(maxlen=180)
 command_queue = queue.Queue(maxsize=20)
 mqtt_online = threading.Event()
 mqtt_client = None
@@ -68,6 +75,7 @@ class Command:
     done: threading.Event = field(default_factory=threading.Event)
     reply: object = None
     fan_request_id: int = None
+    light_request_id: int = None
 
 
 def parse_state(value):
@@ -98,6 +106,7 @@ def rpc_reply(rpc_id, payload):
 
 def enqueue(command):
     try:
+        command.deadline = time.monotonic() + 6
         command_queue.put_nowait(command)
         return True
     except queue.Full:
@@ -148,6 +157,15 @@ def on_message(client, userdata, message):
         cmd = Command("FAN " + mode, target=mode, rpc_id=rpc_id)
     elif method == "getFan":
         cmd = Command("FAN STATUS", rpc_id=rpc_id)
+    elif method == "setLight":
+        value = params.get("mode") if isinstance(params, dict) else params
+        mode = value.upper() if isinstance(value, str) else None
+        if mode not in ("AUTO", "ON", "OFF"):
+            rpc_reply(rpc_id, {"success": False, "error": "Use AUTO, ON or OFF"})
+            return
+        cmd = Command("LIGHT " + mode, target=mode, rpc_id=rpc_id)
+    elif method == "getLight":
+        cmd = Command("LIGHT STATUS", rpc_id=rpc_id)
     else:
         rpc_reply(rpc_id, {"success": False, "error": "Unknown method"})
         return
@@ -167,6 +185,10 @@ def get_state():
     with state_lock:
         result = dict(state)
     last = result.pop("last_monotonic")
+    last_light = result.pop("last_light_monotonic")
+    last_fan = result.pop("last_fan_monotonic")
+    result["light_online"] = last_light is not None and time.monotonic() - last_light < 7
+    result["fan_online"] = last_fan is not None and time.monotonic() - last_fan < 15
     result["sensor_online"] = last is not None and time.monotonic() - last < 10
     result["mqtt_online"] = mqtt_online.is_set()
     result["ai_model_samples"] = ai_engine.samples
@@ -208,6 +230,26 @@ def control_fan():
         return jsonify({"success": False, "error": "Gateway busy"}), 503
     if not cmd.done.wait(timeout=7):
         return jsonify({"success": False, "error": "No fan confirmation from YoloUNO"}), 504
+    return jsonify(cmd.reply), 200 if cmd.reply.get("success") else 502
+
+
+@app.get("/api/light/history")
+def get_light_history():
+    with state_lock:
+        return jsonify(list(light_history))
+
+
+@app.post("/api/light")
+def control_light():
+    data = request.get_json(silent=True)
+    mode = data.get("mode") if isinstance(data, dict) else None
+    if mode not in ("AUTO", "ON", "OFF"):
+        return jsonify({"success": False, "error": "Expected AUTO, ON or OFF"}), 400
+    cmd = Command("LIGHT " + mode, target=mode)
+    if not enqueue(cmd):
+        return jsonify({"success": False, "error": "Gateway busy"}), 503
+    if not cmd.done.wait(timeout=7):
+        return jsonify({"success": False, "error": "No light confirmation from YoloUNO"}), 504
     return jsonify(cmd.reply), 200 if cmd.reply.get("success") else 502
 
 
@@ -302,7 +344,7 @@ def handle_board_line(line, writer, csv_file, pending):
             publish_json(MQTT_TELEMETRY, {"relay_ch1": relay})
             publish_json(MQTT_ATTRIBUTES, {"relay_ch1": relay})
             print("[RELAY STATE]", "ON" if relay else "OFF", flush=True)
-            if pending is not None and not pending.command.startswith("FAN "):
+            if pending is not None and pending.command in ("ON", "OFF", "STATUS"):
                 success = pending.target is None or pending.target == relay
                 reply = {"success": success, "relay_ch1": relay}
                 pending.reply = reply
@@ -315,6 +357,7 @@ def handle_board_line(line, writer, csv_file, pending):
             with state_lock:
                 state["fan_mode"] = fan_mode
                 state["fan_on"] = fan_on
+                state["last_fan_monotonic"] = time.monotonic()
             publish_json(MQTT_TELEMETRY, {"fan_mode": fan_mode, "fan_on": fan_on})
             publish_json(MQTT_ATTRIBUTES, {"fan_mode": fan_mode, "fan_on": fan_on})
             print("[FAN STATE]", fan_mode, "ON" if fan_on else "OFF", flush=True)
@@ -332,6 +375,40 @@ def handle_board_line(line, writer, csv_file, pending):
                     pending.done.set()
                     rpc_reply(pending.rpc_id, reply)
                     return None
+        light_mode = board_msg.get("light_mode")
+        light_on = board_msg.get("light_on")
+        light_raw = board_msg.get("light_raw")
+        if (light_mode in ("AUTO", "MANUAL") and type(light_on) is bool and
+                type(light_raw) in (int, float) and 0 <= light_raw <= 4095):
+            light_percent = round(light_raw * 100 / 4095, 2)
+            payload = {"light_mode": light_mode, "light_on": light_on,
+                       "light_raw": light_raw, "light_percent": light_percent}
+            with state_lock:
+                state.update(payload, last_light_monotonic=time.monotonic())
+                light_history.append({"timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
+                                      "light_raw": light_raw, "light_percent": light_percent})
+            publish_json(MQTT_TELEMETRY, payload)
+            publish_json(MQTT_ATTRIBUTES, {"light_mode": light_mode, "light_on": light_on})
+            print("[LIGHT STATE]", light_mode, "ON" if light_on else "OFF", "ADC:", light_raw, flush=True)
+            if pending is not None and pending.command.startswith("LIGHT "):
+                req_id = board_msg.get("light_request_id")
+                if type(req_id) is int and req_id > 0 and req_id == pending.light_request_id:
+                    success = (pending.command == "LIGHT STATUS" or
+                               (pending.target == "AUTO" and light_mode == "AUTO") or
+                               (pending.target == "ON" and light_mode == "MANUAL" and light_on) or
+                               (pending.target == "OFF" and light_mode == "MANUAL" and not light_on))
+                    reply = {"success": bool(success), **payload}
+                    pending.reply = reply
+                    pending.done.set()
+                    rpc_reply(pending.rpc_id, reply)
+                    return None
+        light_error = board_msg.get("light_error")
+        if light_error and pending is not None and pending.command.startswith("LIGHT "):
+            reply = {"success": False, "error": str(light_error)}
+            pending.reply = reply
+            pending.done.set()
+            rpc_reply(pending.rpc_id, reply)
+            return None
         fan_error = board_msg.get("fan_error")
         if fan_error and pending is not None and pending.command.startswith("FAN "):
             reply = {"success": False, "error": str(fan_error)}
@@ -343,6 +420,10 @@ def handle_board_line(line, writer, csv_file, pending):
         match = re.match(r"^FAN TX QUEUED request=(\d+) command=\d+$", line)
         if match and pending is not None and pending.command.startswith("FAN "):
             pending.fan_request_id = int(match.group(1))
+    elif line.startswith("LIGHT TX QUEUED request="):
+        match = re.match(r"^LIGHT TX QUEUED request=(\d+) command=\d+$", line)
+        if match and pending is not None and pending.command.startswith("LIGHT "):
+            pending.light_request_id = int(match.group(1))
     elif "ERROR" in line or "READY" in line:
         print("[BOARD]", line, flush=True)
     return pending
@@ -368,7 +449,7 @@ def main():
 
     csv_dir = Path(__file__).resolve().parent / "data"
     csv_dir.mkdir(parents=True, exist_ok=True)
-    csv_path = csv_dir / "t10_sensor_data.csv"
+    csv_path = csv_dir / "t10_live_sensor_data.csv"
     write_header = not csv_path.exists() or csv_path.stat().st_size == 0
 
     try:
@@ -382,7 +463,7 @@ def main():
             threading.Thread(target=run_http, daemon=True).start()
             print("[WEB] Open http://127.0.0.1:5000", flush=True)
             ser.write(b"STATUS\n")
-            ser.write(b"FAN STATUS\n")
+            # FAN/LIGHT periodic firmware reports initialize state; no untracked requests.
             pending = None
             with csv_path.open("a", newline="", encoding="utf-8") as csv_file:
                 writer = csv.writer(csv_file)
@@ -397,10 +478,15 @@ def main():
                         except queue.Empty:
                             pass
                         else:
+                            if time.monotonic() >= cmd.deadline:
+                                cmd.reply = {"success": False, "error": "Command expired in queue"}
+                                cmd.done.set()
+                                rpc_reply(cmd.rpc_id, cmd.reply)
+                                continue
                             try:
                                 ser.write((cmd.command + "\n").encode("utf-8"))
                                 ser.flush()
-                                cmd.deadline = time.monotonic() + 4
+                                cmd.deadline = min(cmd.deadline, time.monotonic() + 4)
                                 pending = cmd
                                 print("[SERIAL COMMAND]", cmd.command, flush=True)
                             except serial.SerialException as exc:
@@ -414,7 +500,7 @@ def main():
                         pending.reply = {"success": False, "error": "Device response timeout"}
                         pending.done.set()
                         rpc_reply(pending.rpc_id, pending.reply)
-                        print("[SERIAL] RELAY TIMEOUT", flush=True)
+                        print("[SERIAL] DEVICE TIMEOUT", flush=True)
                         pending = None
     except KeyboardInterrupt:
         print("\n[GATEWAY] Stopped")

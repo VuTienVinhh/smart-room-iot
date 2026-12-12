@@ -1,0 +1,64 @@
+# PlatformIO generated files
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# Python cache and environments
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# IDE settings
+.vscode/
+*.code-workspace
+
+# Credentials
+.env
+.env.*
+!.env.example
+secrets.json
+credentials.json
+access_token.txt
+token.txt
+
+# Old integration packages
+/FAN02/
+/FAN02_backups/
+/FINAL_BACKUP/
+/fan_test/
+/light_test/
+
+# Backup files
+backup/
+backups/
+*.bak
+*.zip
+
+# Runtime databases
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+*.db
+
+# Runtime sensor data
+/gateway/data/*
+!/gateway/data/t10_sensor_data.csv
+
+# Old gateway versions and development scripts
+/gateway/apply_n06_patch.py
+/gateway/coreiot_rpc_gateway.py
+/gateway/coreiot_telemetry_test.py
+/gateway/gateway_local_ui.py
+/gateway/relay_control_test.py
+/gateway/serial_reader.py
+
+# Logs
+*.log
+
+# Windows and OS files
+Thumbs.db
+.DS_Store
+desktop.ini

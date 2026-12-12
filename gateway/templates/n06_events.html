@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Smart Room | Event History</title>
+<style>
+:root{--bg:#f4f7fb;--ink:#16243b;--muted:#64748b;--edge:#dee5ef;--accent:#285cf4;--green:#087f5b}
+*{box-sizing:border-box}body{font:15px/1.5 'Segoe UI',Arial,sans-serif;background:var(--bg);margin:0;color:var(--ink)}
+.main{max-width:1240px;margin:0 auto;padding:36px 24px 55px}.top{display:flex;justify-content:space-between;align-items:center;gap:15px;flex-wrap:wrap}
+h1{font-size:30px;letter-spacing:-.8px;margin:5px 0}h2{font-size:17px;margin:0}.over{font-size:11px;font-weight:800;color:var(--accent);letter-spacing:2px}
+.subtitle{color:var(--muted);margin:5px 0 20px}a{color:var(--accent);text-decoration:none;font-weight:650}
+.link{border:1px solid var(--edge);background:white;padding:11px 16px;border-radius:10px}
+.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-bottom:16px}.card,.panel{background:white;border:1px solid var(--edge);border-radius:16px;padding:19px;box-shadow:0 4px 14px #10243b06}
+.caption{color:var(--muted);font-size:12px;font-weight:700;text-transform:uppercase}.count{font-size:30px;font-weight:750;margin-top:5px}.panel{margin-top:14px}
+.filters{display:flex;flex-wrap:wrap;align-items:end;gap:12px;margin:16px 0 14px}label{font-size:12px;font-weight:700;color:var(--muted);display:block;margin-bottom:5px}
+select,input,button{border:1px solid #cbd5e1;border-radius:8px;padding:9px 10px;font:inherit;background:white;color:var(--ink)}button{cursor:pointer;font-weight:650}
+.primary{background:var(--accent);border-color:var(--accent);color:white}.download{background:#e9f6ef;color:#0d6845;border-color:#d3e8db}.scroll{width:100%;overflow:auto}
+table{width:100%;border-collapse:collapse;min-width:890px}th{text-transform:uppercase;font-size:11px;letter-spacing:.6px;color:var(--muted);background:#f8fafc;text-align:left;padding:12px}td{border-top:1px solid #e8edf3;padding:12px;font-size:13px;vertical-align:top}td.num{font-variant-numeric:tabular-nums;white-space:nowrap}.nowrap{white-space:nowrap}
+.pill{display:inline-block;background:#e7eefa;border-radius:6px;padding:3px 8px;font-size:11px;font-weight:750}.pill.live{background:#d7f7e9;color:#086f4d}.pill.sim{background:#e9eaf1;color:#48566f}
+.footer{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-top:13px}.muted{color:var(--muted)}
+.note{padding:11px 13px;border-radius:8px;background:#eef5ff;color:#27538e;font-size:13px;margin-top:14px}
+#message{color:#b42318;font-size:13px;min-height:16px}
+@media(max-width:700px){.cards{grid-template-columns:1fr}.main{padding:20px 12px}.filters{gap:8px}}
+</style>
+</head>
+<body><div class="main">
+<div class="top"><div><div class="over">SMART ROOM · ADVANCED FEATURE N06</div><h1>Event History & Audit</h1></div><a class="link" href="/">← Back to Live Dashboard</a></div>
+<p class="subtitle">Persistent AI-detected events · SQLite-backed log · Filtering & CSV export</p>
+<div class="cards">
+ <div class="card"><div class="caption">Matching events</div><div class="count" id="total">—</div></div>
+ <div class="card"><div class="caption">Source filter</div><div class="count" id="srcCaption">ALL</div></div>
+ <div class="card"><div class="caption">Storage</div><div class="count" id="dbState">CHECKING</div></div>
+</div>
+<div class="panel"><h2>Browse recorded events</h2>
+ <div class="filters">
+  <div><label for="source">Source</label><select id="source"><option value="ALL">All sources</option><option>LIVE</option><option>SIMULATED</option></select></div>
+  <div><label for="kind">Event Type</label><select id="kind"><option value="ALL">All types</option></select></div>
+  <div><label for="dateFrom">From date</label><input type="date" id="dateFrom"></div>
+  <div><label for="dateTo">To date</label><input type="date" id="dateTo"></div>
+  <button class="primary" id="apply">Apply filters</button><button id="reset">Reset</button>
+  <button class="download" id="download">Export filtered CSV</button>
+ </div>
+ <div class="scroll"><table><thead><tr><th>ID</th><th>Timestamp (local)</th><th>Source</th><th>Event type</th><th>Temp</th><th>Humidity</th><th>AI Score</th><th>Message</th></tr></thead><tbody id="rows"><tr><td colspan="8">Loading events...</td></tr></tbody></table></div>
+ <div class="footer"><span id="pageLabel" class="muted"></span><div><button id="prev">Previous</button> <button id="next">Next</button></div></div>
+ <div id="message"></div>
+ <div class="note"><strong>Data integrity:</strong> SIMULATED events are labelled and are not sensor readings. The dashboard reads saved events; it does not change the database, send MQTT commands or control relays. CSV export contains up to 10,000 matching rows.</div>
+</div></div>
+<script>
+const el = x=>document.getElementById(x);let page=1,pages=0;
+const params=()=>{let q=new URLSearchParams();q.set('source',el('source').value);q.set('kind',el('kind').value);if(el('dateFrom').value)q.set('from',el('dateFrom').value);if(el('dateTo').value)q.set('to',el('dateTo').value);return q;};
+function putCell(row,value,klass=''){let td=document.createElement('td');td.textContent=value===null||value===undefined?'—':String(value);if(klass)td.className=klass;row.appendChild(td);return td;}
+async function load(){try{const q=params();q.set('page',String(page));const response=await fetch('/api/n06/events?'+q,{cache:'no-store'});if(!response.ok)throw Error('Server returned '+response.status);const data=await response.json();
+ pages=data.pages;page=data.page;el('total').textContent=data.total;el('srcCaption').textContent=el('source').value;el('dbState').textContent=data.db_exists?'SQLITE OK':'NOT FOUND';
+ const selector=el('kind'),old=selector.value;selector.replaceChildren(new Option('All types','ALL'));for(const kind of data.kinds){selector.add(new Option(kind,kind));}selector.value=[...selector.options].some(o=>o.value===old)?old:'ALL';
+ const body=el('rows');body.replaceChildren();if(!data.items.length){const tr=document.createElement('tr');putCell(tr,'No events match these filters.').colSpan=8;body.appendChild(tr);}else for(const item of data.items){const tr=document.createElement('tr');putCell(tr,item.id,'num');putCell(tr,item.timestamp,'nowrap');let cell=putCell(tr,item.source);cell.className='nowrap';const span=document.createElement('span');span.className='pill '+(item.source==='LIVE'?'live':'sim');span.textContent=item.source;cell.replaceChildren(span);putCell(tr,item.kind,'nowrap');putCell(tr,Number(item.temperature).toFixed(2)+' °C','num');putCell(tr,Number(item.humidity).toFixed(2)+' %','num');putCell(tr,Number(item.score).toFixed(5),'num');putCell(tr,item.message);body.appendChild(tr);}
+ el('pageLabel').textContent='Page '+page+' of '+Math.max(1,pages)+' · '+data.per_page+' rows/page';el('prev').disabled=page<=1;el('next').disabled=page>=pages;el('message').textContent='';
+ }catch(e){el('message').textContent='Failed to load events: '+e.message;}}
+el('apply').onclick=()=>{page=1;load()};el('reset').onclick=()=>{el('source').value='ALL';el('kind').value='ALL';el('dateFrom').value='';el('dateTo').value='';page=1;load()};el('download').onclick=()=>{location.href='/api/n06/events.csv?'+params();};el('prev').onclick=()=>{if(page>1){page--;load()}};el('next').onclick=()=>{if(page<pages){page++;load()}};
+load();
+</script>
+</body></html>
